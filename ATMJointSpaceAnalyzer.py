@@ -12,11 +12,22 @@ import sys as _sys
 _MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
 if _MODULE_DIR not in _sys.path:
     _sys.path.insert(0, _MODULE_DIR)
+import datetime as _datetime
 from tmj_space_core import (
     vertexAreasFromPolyData as _vertexAreas,
     weightedQuantile as _weightedQuantile,
     summaryStats as _summaryStats,
     discretise as _discretise,
+    assignRegions as _assignRegions,
+    landmarkRows as _landmarkRows,
+    writeLandmarksCSV as _writeLandmarksCSV,
+    readLandmarks as _readLandmarks,
+    convertSpace as _convertSpace,
+    md5OfFile as _md5OfFile,
+    landmarkFileStem as _landmarkFileStem,
+    safeFileToken as _safeFileToken,
+    LANDMARK_LABELS as _LANDMARK_LABELS,
+    SOFTWARE_VERSION as _SOFTWARE_VERSION,
 )
 
 import slicer
@@ -53,8 +64,8 @@ class ATMJointSpaceAnalyzer(ScriptedLoadableModule):
         parent.categories = ["Examples"]
         parent.dependencies = []
         parent.contributors = ["Gabriela Schneid Rios", "Henrique Timm Vieira", "Noeli Boscato (UFPel)"]
-        parent.helpText = """
-TMJ Space Analyzer (v0.2.0)
+        parent.helpText = f"""
+TMJ Space Analyzer (v{_SOFTWARE_VERSION})
 
 Module for TMJ joint space analysis:
 1. distance map + functional condylar surface filtering
@@ -63,6 +74,8 @@ Module for TMJ joint space analysis:
 4. automatic export of standardized 3D screenshots in JPG
 5. automatic export of Step 1 and Step 3 statistics to Excel
 6. automatic export of final PDF report
+7. automatic export of the six landmark coordinates (Step 2): 3D Slicer markups
+   file (.mrk.json) and CSV, never overwritten, plus the Step2_Landmarks worksheet
 """
         parent.acknowledgementText = ""
 
@@ -174,6 +187,15 @@ class ATMJointSpaceAnalyzerWidget(ScriptedLoadableModuleWidget, VTKObservationMi
         self.exportFolderEdit.setToolTip("Folder where JPG screenshots, Excel, and PDF will be exported")
         parametersFormLayout.addRow("Export folder:", self.exportFolderEdit)
 
+        self.caseIdEdit = qt.QLineEdit()
+        self.caseIdEdit.setToolTip("Case / joint identifier written with the landmark files (e.g. CASE7_R)")
+        parametersFormLayout.addRow("Case ID:", self.caseIdEdit)
+
+        self.sessionIdEdit = qt.QLineEdit()
+        self.sessionIdEdit.setToolTip("Examiner and session written with the landmark files and used in "
+                                      "their file names (e.g. E1_T1, E1_T2, E2_T1)")
+        parametersFormLayout.addRow("Examiner / session:", self.sessionIdEdit)
+
         step1Button = ctk.ctkCollapsibleButton()
         step1Button.text = "Step 1 — Distance map and filtering"
         self.layout.addWidget(step1Button)
@@ -206,6 +228,12 @@ class ATMJointSpaceAnalyzerWidget(ScriptedLoadableModuleWidget, VTKObservationMi
         )
         self.currentPointLabel.setWordWrap(True)
         step2Layout.addWidget(self.currentPointLabel)
+
+        self.loadLandmarksButton = qt.QPushButton("Load landmark file...")
+        self.loadLandmarksButton.toolTip = ("Load six landmarks saved by this module (.mrk.json or .csv) "
+                                            "or any 3D Slicer markups file (.mrk.json, .fcsv); the list is locked")
+        self.loadLandmarksButton.connect("clicked(bool)", self.onLoadLandmarks)
+        step2Layout.addWidget(self.loadLandmarksButton)
 
         self.runStep2Button = qt.QPushButton("Run Step 2")
         self.runStep2Button.connect("clicked(bool)", self.onRunStep2)
@@ -295,6 +323,22 @@ class ATMJointSpaceAnalyzerWidget(ScriptedLoadableModuleWidget, VTKObservationMi
             "Click 6 times on the model following the displayed order."
         )
 
+    def onLoadLandmarks(self):
+        startDir = self.exportFolderEdit.text if os.path.isdir(self.exportFolderEdit.text) else ""
+        path = qt.QFileDialog.getOpenFileName(
+            None, "Load landmark file", startDir, "Landmark files (*.mrk.json *.json *.fcsv *.csv)")
+        if not path:
+            return
+        try:
+            node = self.logic.loadLandmarkFile(path)
+        except Exception as e:
+            slicer.util.errorDisplay(f"Could not load the landmark file:\n{e}")
+            raise
+        self.removeMarkupObserver()
+        self.markupSelector.setCurrentNode(node)
+        self.currentPointLabel.setText(f"Loaded (locked): {os.path.basename(path)}")
+        self.log(f"Landmarks loaded from {path}")
+
     def onRunStep1(self):
         sourceNode = self.sourceSelector.currentNode()
         targetNode = self.targetSelector.currentNode()
@@ -325,10 +369,19 @@ class ATMJointSpaceAnalyzerWidget(ScriptedLoadableModuleWidget, VTKObservationMi
         try:
             result = self.logic.runStep2(
                 filteredModelName="CondyleFiltered_lt5mm",
-                fiducialNode=markupNode
+                fiducialNode=markupNode,
+                exportFolder=self.exportFolderEdit.text,
+                caseId=self.caseIdEdit.text,
+                sessionId=self.sessionIdEdit.text
             )
-            slicer.util.infoDisplay("Step 2 completed.")
-            self.log("Step 2 completed.")
+            exported = self.logic.lastStep2Data.get("landmark_files", [])
+            if exported:
+                msg = "Step 2 completed.\n\nLandmarks saved to:\n" + "\n".join(exported)
+            else:
+                msg = ("Step 2 completed.\n\nWARNING: no export folder is set, so the landmark "
+                       "coordinates were NOT saved to file.")
+            slicer.util.infoDisplay(msg)
+            self.log(msg)
             self.log(str(result))
         except Exception as e:
             slicer.util.errorDisplay(f"Step 2 error:\n{e}")
@@ -726,6 +779,75 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
             pts.append(np.array(p, dtype=float))
         return pts
 
+    def checkLandmarkLabels(self, fidNode, nExpected=6):
+        """Refuse a list whose standard labels are out of the placement order."""
+        labels = [fidNode.GetNthControlPointLabel(i) for i in range(nExpected)]
+        if set(labels) == set(_LANDMARK_LABELS) and labels != list(_LANDMARK_LABELS):
+            raise RuntimeError("The landmark labels are not in the required order:\n"
+                               + ", ".join(labels) + "\nExpected: " + ", ".join(_LANDMARK_LABELS))
+        return labels
+
+    def modelFileInfo(self, node):
+        """File name (without folder), MD5 and transform status of a model node."""
+        info = {"name": node.GetName() if node else "", "file": "", "md5": "", "transformed": False}
+        if node is None:
+            return info
+        storage = node.GetStorageNode()
+        path = storage.GetFileName() if storage else ""
+        info["file"] = os.path.basename(path) if path else ""
+        info["md5"] = _md5OfFile(path) if path else ""
+        info["transformed"] = node.GetParentTransformNode() is not None
+        return info
+
+    def exportLandmarks(self, fidNode, pointsRAS, labels, exportFolder, caseId="", sessionId=""):
+        """Write the landmarks as a 3D Slicer markups file and as CSV; never overwrite."""
+        self.ensureDir(exportFolder)
+        condyle = self.lastStep1Data.get("condyle", {})
+        fossa = self.lastStep1Data.get("fossa", {})
+        transformed = bool(condyle.get("transformed") or fossa.get("transformed")
+                           or fidNode.GetParentTransformNode() is not None)
+        metadata = {
+            "ExportedAt": _datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "CaseID": caseId, "ExaminerSession": sessionId,
+            "CondyleFile": condyle.get("file", ""), "CondyleMD5": condyle.get("md5", ""),
+            "FossaFile": fossa.get("file", ""), "FossaMD5": fossa.get("md5", ""),
+            "ModelsTransformed": "yes" if transformed else "no",
+        }
+        rows = _landmarkRows(pointsRAS, labels, metadata)
+        token = _safeFileToken("_".join(t for t in (caseId, sessionId) if t))
+        stem = _landmarkFileStem(exportFolder, "ATM_landmarks" + (f"_{token}" if token else ""))
+        files = []
+        csvPath = stem + ".csv"
+        _writeLandmarksCSV(csvPath, rows)
+        files.append(csvPath)
+        mrkPath = stem + ".mrk.json"
+        try:
+            if slicer.util.saveNode(fidNode, mrkPath):
+                files.append(mrkPath)
+        except Exception as e:
+            print(f"Markups file not written ({e}); the CSV holds the same coordinates.")
+        return rows, files
+
+    def loadLandmarkFile(self, path):
+        """Create a locked landmark list from a saved file."""
+        name = "ATM_6pts_" + _safeFileToken(os.path.basename(path).split(".")[0])
+        if path.lower().endswith(".csv"):
+            pts, space, labels = _readLandmarks(path)
+            ras = _convertSpace(pts, space, "RAS")
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
+            for p, label in zip(ras, labels):
+                node.AddControlPointWorld(vtk.vtkVector3d(*[float(c) for c in p]), label)
+        else:
+            node = slicer.util.loadMarkups(path)
+            if node is None:
+                raise RuntimeError("3D Slicer could not read the file.")
+            node.SetName(name)
+        if node.GetNumberOfControlPoints() < 6:
+            raise RuntimeError(f"The file holds {node.GetNumberOfControlPoints()} point(s); 6 are required.")
+        self.checkLandmarkLabels(node)
+        node.SetLocked(True)
+        return node
+
     def createLineMarkup(self, name, p1, p2, color=(1, 0, 0)):
         self.removeNodeIfExists(name)
         lineNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", name)
@@ -875,8 +997,18 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
         row.update(_summaryStats(vals, weights))
         return row
 
+    def landmarkReportLines(self, landmarkRows):
+        if not landmarkRows:
+            return ["Landmarks: not exported (no export folder was set at Step 2)."]
+        first = landmarkRows[0]
+        lines = [f"Landmarks (RAS, mm) - case {first.get('CaseID') or '-'}, "
+                 f"session {first.get('ExaminerSession') or '-'}, exported {first.get('ExportedAt') or '-'}"]
+        for r in landmarkRows:
+            lines.append(f"{r['Index']}. {r['Label']}: R {r['R_mm']:.3f}  A {r['A_mm']:.3f}  S {r['S_mm']:.3f}")
+        return lines
+
     def buildPdfReport(self, pdfPath, step1Images, step3Images, step1StatsRows, step1DistRows,
-                       step2Rows, overallRows, regionRows, regionDistRows):
+                       step2Rows, overallRows, regionRows, regionDistRows, landmarkRows=None):
         if not REPORTLAB_AVAILABLE:
             return False, "reportlab is not installed. PDF export was skipped."
 
@@ -953,6 +1085,7 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
         for row in step2Rows:
             for k, v in row.items():
                 lines.append(f"{k}: {v}")
+        lines.extend([""] + self.landmarkReportLines(landmarkRows))
         draw_lines(lines)
 
         c.showPage(); new_page("Step 3 Overall Filtered Statistics")
@@ -989,7 +1122,7 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
         c.save()
         return True, None
 
-    def buildSummaryPdfReport(self, pdfPath, step1Images, step3Images, step1StatsRows, step1DistRows, overallRows, regionRows, regionDistRows):
+    def buildSummaryPdfReport(self, pdfPath, step1Images, step3Images, step1StatsRows, step1DistRows, overallRows, regionRows, regionDistRows, landmarkRows=None):
         if not REPORTLAB_AVAILABLE:
             return False, "reportlab is not installed. PDF summary export was skipped."
 
@@ -1054,6 +1187,15 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
             y -= 5 * mm
             body(f"within ±0.5 mm {dist.get('WithinExpected_Percent',0):.2f}% | below {dist.get('BelowExpected_Percent',0):.2f}% | above {dist.get('AboveExpected_Percent',0):.2f}%", 24 * mm, y)
             y -= 8 * mm
+
+        if landmarkRows:
+            y -= 2 * mm
+            first = landmarkRows[0]
+            section(f"Landmarks (RAS, mm) - session {first.get('ExaminerSession') or '-'}", y)
+            y -= 7 * mm
+            for line in self.landmarkReportLines(landmarkRows)[1:]:
+                body(line, 20 * mm, y, size=8)
+                y -= 4.5 * mm
 
         c.save()
         return True, None
@@ -1182,7 +1324,8 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
             else:
                 excelWarning = "openpyxl is not installed. Excel export was skipped."
 
-        self.lastStep1Data = {"stats_rows": step1Rows, "distribution_rows": step1DistRows, "images": exportedFiles, "excel_path": excelPath}
+        self.lastStep1Data = {"stats_rows": step1Rows, "distribution_rows": step1DistRows, "images": exportedFiles, "excel_path": excelPath,
+                              "condyle": self.modelFileInfo(sourceNode), "fossa": self.modelFileInfo(targetNode)}
 
         return {
             "global_n": int(len(values)),
@@ -1202,7 +1345,7 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
     # ------------------------
     # STEP 2
     # ------------------------
-    def runStep2(self, filteredModelName, fiducialNode):
+    def runStep2(self, filteredModelName, fiducialNode, exportFolder="", caseId="", sessionId=""):
         modelNode = self.getNode(filteredModelName)
         poly = modelNode.GetPolyData()
         if poly is None or poly.GetNumberOfPoints() == 0:
@@ -1211,41 +1354,11 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
         points = vtk_to_numpy(poly.GetPoints().GetData())
 
         p_ant, p_am_m, p_am_d, p_mp_m, p_mp_d, p_pos = self.getFiducialPoints(fiducialNode, 6)
+        labels = self.checkLandmarkLabels(fiducialNode)
 
-        apAxis = self.normalize(p_ant - p_pos)
-        origin = p_pos.copy()
-
-        proj = np.dot(points - origin, apAxis)
-
-        proj_am_m = np.dot(p_am_m - origin, apAxis)
-        proj_am_d = np.dot(p_am_d - origin, apAxis)
-        proj_mp_m = np.dot(p_mp_m - origin, apAxis)
-        proj_mp_d = np.dot(p_mp_d - origin, apAxis)
-
-        cut_am = (proj_am_m + proj_am_d) / 2.0
-        cut_mp = (proj_mp_m + proj_mp_d) / 2.0
-
-        if not (cut_mp < cut_am):
-            raise RuntimeError("The cuts are inconsistent: the middle–posterior boundary must precede the anterior–middle boundary.")
-
-        z_coords = points[:, 2]
-        am_z_level = (p_am_m[2] + p_am_d[2]) / 2.0
-        mp_z_level = (p_mp_m[2] + p_mp_d[2]) / 2.0
-        middle_min_z = max(am_z_level, mp_z_level)
-
-        anterior_min_z = p_ant[2]
-        posterior_min_z = p_pos[2]
-
-        regions = np.zeros(len(points), dtype=np.int16)
-
-        for i, val in enumerate(proj):
-            z = z_coords[i]
-            if val <= cut_mp:
-                regions[i] = 1 if z >= posterior_min_z else 0
-            elif val <= cut_am:
-                regions[i] = 2 if z >= middle_min_z else 0
-            else:
-                regions[i] = 3 if z >= anterior_min_z else 0
+        # Region assignment shared with the batch script (tmj_space_core.assignRegions);
+        # same arithmetic as v0.1.0 and v0.2.0.
+        regions, step2Info = _assignRegions(points, [p_ant, p_am_m, p_am_d, p_mp_m, p_mp_d, p_pos])
 
         polyOut = vtk.vtkPolyData(); polyOut.DeepCopy(poly)
         self.removeExistingArray(polyOut, "AP_Manual_6pts")
@@ -1262,8 +1375,23 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
         self.createLineMarkup("CutLine_AM", p_am_m, p_am_d, color=(1, 0, 0))
         self.createLineMarkup("CutLine_MP", p_mp_m, p_mp_d, color=(0, 1, 0))
 
-        step2Rows = [{"cut_mp": float(cut_mp), "cut_am": float(cut_am), "am_z_level": float(am_z_level), "mp_z_level": float(mp_z_level), "middle_min_z": float(middle_min_z), "anterior_min_z": float(anterior_min_z), "posterior_min_z": float(posterior_min_z), "n_posterior": int(np.sum(regions == 1)), "n_middle": int(np.sum(regions == 2)), "n_anterior": int(np.sum(regions == 3)), "n_excluded": int(np.sum(regions == 0))}]
-        self.lastStep2Data = {"rows": step2Rows}
+        step2Rows = [step2Info]
+
+        pointsRAS = [p_ant, p_am_m, p_am_d, p_mp_m, p_mp_d, p_pos]
+        landmarkRows, landmarkFiles = [], []
+        if exportFolder:
+            landmarkRows, landmarkFiles = self.exportLandmarks(
+                fiducialNode, pointsRAS, labels, exportFolder, caseId, sessionId)
+            if OPENPYXL_AVAILABLE:
+                excelPath = self.getExcelPath(exportFolder)
+                wb = self.getOrCreateWorkbook(excelPath)
+                self.writeSheet(wb, "Step2_Summary", step2Rows)
+                self.writeSheet(wb, "Step2_Landmarks", landmarkRows)
+                self.saveWorkbook(wb, excelPath)
+        else:
+            landmarkRows = _landmarkRows(pointsRAS, labels, {"CaseID": caseId, "ExaminerSession": sessionId})
+
+        self.lastStep2Data = {"rows": step2Rows, "landmark_rows": landmarkRows, "landmark_files": landmarkFiles}
         return step2Rows[0]
 
 
@@ -1426,6 +1554,8 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
                 self.writeSheet(wb, "Step3_RegionDistribution", regionDistRows)
                 if self.lastStep2Data.get("rows"):
                     self.writeSheet(wb, "Step2_Summary", self.lastStep2Data["rows"])
+                if self.lastStep2Data.get("landmark_rows"):
+                    self.writeSheet(wb, "Step2_Landmarks", self.lastStep2Data["landmark_rows"])
 
                 imageRows=[{"Step":"Step3","ImagePath":path} for path in exportedFiles]
                 if "ExportedImages" in wb.sheetnames:
@@ -1453,11 +1583,12 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
             step1DistRows=self.lastStep1Data.get("distribution_rows", [])
             step2Rows=self.lastStep2Data.get("rows", [])
 
-            ok,msg=self.buildPdfReport(pdfPath, step1Images, exportedFiles, step1StatsRows, step1DistRows, step2Rows, overallRows, regionStatsRows, regionDistRows)
+            landmarkRows=self.lastStep2Data.get("landmark_rows", [])
+            ok,msg=self.buildPdfReport(pdfPath, step1Images, exportedFiles, step1StatsRows, step1DistRows, step2Rows, overallRows, regionStatsRows, regionDistRows, landmarkRows)
             if not ok:
                 pdfWarning=msg
 
-            ok2,msg2=self.buildSummaryPdfReport(summaryPdfPath, step1Images, exportedFiles, step1StatsRows, step1DistRows, overallRows, regionStatsRows, regionDistRows)
+            ok2,msg2=self.buildSummaryPdfReport(summaryPdfPath, step1Images, exportedFiles, step1StatsRows, step1DistRows, overallRows, regionStatsRows, regionDistRows, landmarkRows)
             if not ok2:
                 summaryPdfWarning=msg2
 

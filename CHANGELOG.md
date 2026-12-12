@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.2.1
+
+Landmark coordinates are saved automatically. The distance computation, the regional
+subdivision and every descriptor are unchanged from v0.2.0: on the same meshes and
+landmarks, v0.2.0 and v0.2.1 return identical values.
+
+### Added
+- **Automatic landmark export at Step 2.** When an export folder is set, the six
+  landmarks are written as a 3D Slicer markups file (`.mrk.json`, LPS) and as CSV (RAS
+  and LPS coordinates, labels in placement order, software version, export time, case
+  and session identifiers, file names and MD5 checksums of the condyle and fossa meshes,
+  transform flag). Existing files are never overwritten. The same table is written to the
+  new `Step2_Landmarks` worksheet and printed in both PDF reports.
+- **Case ID** and **Examiner / session** fields, recorded with the landmarks and used in
+  the landmark file names.
+- **Load landmark file...** — reloads landmarks saved by the module (`.mrk.json`, `.csv`)
+  or any 3D Slicer markups file (`.mrk.json`, `.fcsv`) as a locked list, so an analysis
+  can be repeated without placing the points again.
+- `batch_regions.py` — headless stages 1–3 from the STL meshes and one or more landmark
+  files per joint; one CSV row per landmark file, with continuous, area-weighted and
+  v0.1.0-style discretised regional descriptors computed on the same vertices.
+- `tmj_space_core.py`: `assignRegions`, `segmentRegions`, `computeRegionStats` and the
+  landmark-file readers and writers, shared by the module and `batch_regions.py`.
+- `tests/` — checks, outside 3D Slicer, that v0.2.1 returns exactly the values of v0.2.0
+  and that the landmark files round-trip through `batch_regions.py`.
+
+### Changed
+- Step 2 calls `tmj_space_core.assignRegions` instead of an inline loop (same arithmetic,
+  vectorised), and the Step 2 summary is also written to the workbook at Step 2.
+- Step 2 refuses a landmark list whose standard labels are out of placement order.
+
+
 ## v0.2.0
 
 Statistical output of the module revised. The stage-1 and stage-3 descriptors are

@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software, please cite this repository and, when available, the corresponding peer-reviewed article."
 type: software
 title: "TMJ Space Analyzer"
-version: "0.2.0"
-date-released: "2026-11-16"
+version: "0.2.1"
+date-released: "2026-12-12"
 doi: "10.5281/zenodo.24286264"
 identifiers:
   - type: doi
