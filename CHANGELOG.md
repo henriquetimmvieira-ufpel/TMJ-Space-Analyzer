@@ -31,6 +31,11 @@ landmarks, v0.2.0 and v0.2.1 return identical values.
   vectorised), and the Step 2 summary is also written to the workbook at Step 2.
 - Step 2 refuses a landmark list whose standard labels are out of placement order.
 
+### Fixed
+- The colour legend shows the distance values (mm) again. In recent 3D Slicer versions (seen on 5.12.4) it
+  showed the colour-table entry names, printed as "(none)"; this also affected the
+  exported screenshots. Display only: no computed value changes.
+
 
 ## v0.2.0
 

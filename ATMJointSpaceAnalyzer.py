@@ -643,6 +643,8 @@ class ATMJointSpaceAnalyzerLogic(ScriptedLoadableModuleLogic):
         colorLegendDisplayNode.SetVisibility(True)
         colorLegendDisplayNode.SetTitleText(titleText)
         colorLegendDisplayNode.SetLabelFormat("%0.2f")
+        if hasattr(colorLegendDisplayNode, "SetUseColorNamesForLabels"):
+            colorLegendDisplayNode.SetUseColorNamesForLabels(False)  # numeric labels, not colour names
         colorLegendDisplayNode.SetSize(0.12, 0.5)
         colorLegendDisplayNode.SetPosition(0.85, 0.15)
         return colorLegendDisplayNode
