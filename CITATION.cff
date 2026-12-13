@@ -3,12 +3,15 @@ message: "If you use this software, please cite this repository and, when availa
 type: software
 title: "TMJ Space Analyzer"
 version: "0.2.1"
-date-released: "2026-12-12"
+date-released: "2026-12-13"
 doi: "10.5281/zenodo.24286264"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.24286264"
     description: "Concept DOI (all versions)"
+  - type: doi
+    value: "10.5281/zenodo.25156081"
+    description: "Version 0.2.1"
   - type: doi
     value: "10.5281/zenodo.24290837"
     description: "Version 0.2.0"
